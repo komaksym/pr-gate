@@ -11,6 +11,10 @@ on:
         description: Command the test job runs after npm ci. An empty string skips the test job.
         type: string
         default: npm run lint && npm run verify
+      require_infographic:
+        description: Require an embedded infographic image in the pull request body.
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -60,6 +64,236 @@ jobs:
             echo "::error::Use a Conventional Commits title, for example fix(player): keep the queue order. Edit the title, then re-run this job. Title edits do not start a new run."
             exit 1
           fi
+
+  infographic:
+    if: github.event_name == 'pull_request' && inputs.require_infographic
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require an embedded PR infographic image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          PR_BODY=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.body // ""')
+          export PR_BODY
+          python3 - <<'PY'
+          from __future__ import annotations
+
+          import os
+          import re
+          import sys
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import parse_qs, unquote, urlsplit
+
+          IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+          MARKDOWN_IMAGE_RE = re.compile(
+              r"!\[[^\]]*\]\(\s*(?:<([^>\s]+)>|([^\s)]+))(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
+          )
+          FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+          INLINE_CODE_RE = re.compile(r"(`+)(?!`)(?:(?!\1).)*?\1", re.DOTALL)
+          REMEDIATION = (
+              "Embed an infographic image in the PR body using a committed repo blob URL "
+              "(https://github.com/<org>/<repo>/blob/<branch>/<path>.png?raw=true), "
+              "a https://raw.githubusercontent.com/... image URL, or a GitHub "
+              "https://github.com/user-attachments/assets/... upload."
+          )
+
+
+          class _ImgSrcParser(HTMLParser):
+              def __init__(self) -> None:
+                  super().__init__()
+                  self.srcs: list[str] = []
+
+              def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                  if tag.lower() != "img":
+                      return
+                  for key, value in attrs:
+                      if key.lower() == "src" and value:
+                          self.srcs.append(value.strip())
+
+
+          def _strip_code(body: str) -> str:
+              kept_lines: list[str] = []
+              fence_char: str | None = None
+              fence_len = 0
+              for line in body.splitlines(keepends=True):
+                  stripped = line.rstrip("\r\n")
+                  if fence_char is None:
+                      match = FENCE_OPEN_RE.match(stripped)
+                      if match:
+                          fence, info = match.group(1), match.group(2)
+                          if fence[0] != "`" or "`" not in info:
+                              fence_char = fence[0]
+                              fence_len = len(fence)
+                              continue
+                      kept_lines.append(line)
+                  else:
+                      close_match = re.match(
+                          rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$",
+                          stripped,
+                      )
+                      if close_match:
+                          fence_char = None
+                          fence_len = 0
+              without_fences = "".join(kept_lines)
+              return INLINE_CODE_RE.sub("", without_fences)
+
+
+          def extract_image_urls(body: str) -> list[str]:
+              cleaned = _strip_code(body)
+              urls: list[str] = []
+              for match in MARKDOWN_IMAGE_RE.finditer(cleaned):
+                  url = (match.group(1) or match.group(2) or "").strip()
+                  if url:
+                      urls.append(url)
+              parser = _ImgSrcParser()
+              parser.feed(cleaned)
+              urls.extend(parser.srcs)
+              return urls
+
+
+          def _has_image_extension(path: str) -> bool:
+              return path.lower().endswith(IMAGE_EXTENSIONS)
+
+
+          def _allowed_refs() -> list[str]:
+              refs: list[str] = []
+              for var in ("GITHUB_HEAD_REF", "PR_HEAD_SHA", "GITHUB_SHA"):
+                  value = os.environ.get(var, "").strip().strip("/")
+                  if value and value not in refs:
+                      refs.append(value)
+              return refs
+
+
+          def _resolve_relative_file(resolved_root: Path, rel_segments: list[str]) -> Path | None:
+              if not rel_segments or any(seg in ("", ".", "..") for seg in rel_segments):
+                  return None
+              candidate = resolved_root.joinpath(*rel_segments).resolve()
+              try:
+                  candidate.relative_to(resolved_root)
+              except ValueError:
+                  return None
+              if candidate.is_file() and candidate.stat().st_size > 0:
+                  return candidate
+              return None
+
+
+          def _resolve_repo_blob_file(repo_root: Path, rest_segments: list[str]) -> Path | None:
+              resolved_root = repo_root.resolve()
+              allowed_refs = _allowed_refs()
+              if allowed_refs:
+                  for ref in allowed_refs:
+                      ref_segments = [seg for seg in ref.split("/") if seg]
+                      if len(rest_segments) > len(ref_segments) and rest_segments[: len(ref_segments)] == ref_segments:
+                          candidate = _resolve_relative_file(resolved_root, rest_segments[len(ref_segments) :])
+                          if candidate is not None:
+                              return candidate
+                  return None
+
+              for split_index in range(1, len(rest_segments)):
+                  candidate = _resolve_relative_file(resolved_root, rest_segments[split_index:])
+                  if candidate is not None:
+                      return candidate
+              return None
+
+
+          def _validate_url(url: str, repo_root: Path) -> tuple[bool, str, Path | None]:
+              if url.startswith("file://") or url.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", url):
+                  return False, f"local path is not allowed: {url}", None
+
+              parsed = urlsplit(url)
+              if parsed.scheme != "https":
+                  return False, f"non-HTTPS or relative image URL is not allowed: {url}", None
+
+              host = parsed.netloc.lower()
+              path = unquote(parsed.path)
+              segments = [seg for seg in path.split("/") if seg]
+
+              if host == "github.com":
+                  if len(segments) >= 3 and segments[0] == "user-attachments" and segments[1] == "assets":
+                      return True, "github user-attachments asset", None
+
+                  if len(segments) >= 5 and segments[2] == "blob":
+                      expected_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+                      url_repo = f"{segments[0]}/{segments[1]}"
+                      if expected_repo and url_repo.lower() != expected_repo.lower():
+                          return (
+                              False,
+                              f"repo blob URL must reference {expected_repo}, got {url_repo}: {url}",
+                              None,
+                          )
+                      if not _has_image_extension(path):
+                          return (
+                              False,
+                              f"repo blob URL must point to a {', '.join(IMAGE_EXTENSIONS)} image: {url}",
+                              None,
+                          )
+                      raw_values = parse_qs(parsed.query).get("raw", [])
+                      if "true" not in raw_values:
+                          return False, f"repo blob URL must include ?raw=true: {url}", None
+                      resolved = _resolve_repo_blob_file(repo_root, segments[3:])
+                      if resolved is None:
+                          return (
+                              False,
+                              f"committed file for repo blob URL was not found or ref did not match under {repo_root}: {url}",
+                              None,
+                          )
+                      return True, "committed repo blob image", resolved
+
+                  return False, f"unsupported github.com image URL: {url}", None
+
+              if host == "raw.githubusercontent.com":
+                  if len(segments) >= 4 and _has_image_extension(path):
+                      return True, "raw.githubusercontent.com image", None
+                  return (
+                      False,
+                      f"raw.githubusercontent.com URL must point to a {', '.join(IMAGE_EXTENSIONS)} image: {url}",
+                      None,
+                  )
+
+              return False, f"unsupported image host ({host}): {url}", None
+
+
+          body = os.environ.get("PR_BODY", "")
+          if not body.strip():
+              print("FAIL: PR body is empty.", file=sys.stderr)
+              print(f"Remediation: {REMEDIATION}", file=sys.stderr)
+              raise SystemExit(1)
+
+          urls = extract_image_urls(body)
+          if not urls:
+              print(
+                  "FAIL: No Markdown image (![alt](url)) or HTML <img src=...> found in PR body.",
+                  file=sys.stderr,
+              )
+              print(f"Remediation: {REMEDIATION}", file=sys.stderr)
+              raise SystemExit(1)
+
+          repo_root = Path.cwd()
+          reasons: list[str] = []
+          for url in urls:
+              ok, _detail, matched_path = _validate_url(url, repo_root)
+              if ok:
+                  suffix = f" (verified file: {matched_path})" if matched_path is not None else ""
+                  print(f"PASS: found valid PR infographic image: {url}{suffix}")
+                  raise SystemExit(0)
+              reasons.append(_detail)
+
+          print("FAIL: PR body is missing a valid infographic image.", file=sys.stderr)
+          for reason in reasons:
+              print(f"  - {reason}", file=sys.stderr)
+          print(f"Remediation: {REMEDIATION}", file=sys.stderr)
+          raise SystemExit(1)
+          PY
 
   actionlint:
     runs-on: ubuntu-latest
