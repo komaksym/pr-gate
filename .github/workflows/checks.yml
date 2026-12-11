@@ -71,14 +71,19 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Require an embedded PR infographic image
         env:
-          PR_BODY: ${{ github.event.pull_request.body }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          PR_BODY=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.body // ""')
+          export PR_BODY
           python3 - <<'PY'
           from __future__ import annotations
 
@@ -93,6 +98,8 @@ jobs:
           MARKDOWN_IMAGE_RE = re.compile(
               r"!\[[^\]]*\]\(\s*(?:<([^>\s]+)>|([^\s)]+))(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
           )
+          FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+          INLINE_CODE_RE = re.compile(r"(`+)(?!`)(?:(?!\1).)*?\1", re.DOTALL)
           REMEDIATION = (
               "Embed an infographic image in the PR body using a committed repo blob URL "
               "(https://github.com/<org>/<repo>/blob/<branch>/<path>.png?raw=true), "
@@ -114,14 +121,42 @@ jobs:
                           self.srcs.append(value.strip())
 
 
+          def _strip_code(body: str) -> str:
+              kept_lines: list[str] = []
+              fence_char: str | None = None
+              fence_len = 0
+              for line in body.splitlines(keepends=True):
+                  stripped = line.rstrip("\r\n")
+                  if fence_char is None:
+                      match = FENCE_OPEN_RE.match(stripped)
+                      if match:
+                          fence, info = match.group(1), match.group(2)
+                          if fence[0] != "`" or "`" not in info:
+                              fence_char = fence[0]
+                              fence_len = len(fence)
+                              continue
+                      kept_lines.append(line)
+                  else:
+                      close_match = re.match(
+                          rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$",
+                          stripped,
+                      )
+                      if close_match:
+                          fence_char = None
+                          fence_len = 0
+              without_fences = "".join(kept_lines)
+              return INLINE_CODE_RE.sub("", without_fences)
+
+
           def extract_image_urls(body: str) -> list[str]:
+              cleaned = _strip_code(body)
               urls: list[str] = []
-              for match in MARKDOWN_IMAGE_RE.finditer(body):
+              for match in MARKDOWN_IMAGE_RE.finditer(cleaned):
                   url = (match.group(1) or match.group(2) or "").strip()
                   if url:
                       urls.append(url)
               parser = _ImgSrcParser()
-              parser.feed(body)
+              parser.feed(cleaned)
               urls.extend(parser.srcs)
               return urls
 
@@ -130,18 +165,43 @@ jobs:
               return path.lower().endswith(IMAGE_EXTENSIONS)
 
 
+          def _allowed_refs() -> list[str]:
+              refs: list[str] = []
+              for var in ("GITHUB_HEAD_REF", "PR_HEAD_SHA", "GITHUB_SHA"):
+                  value = os.environ.get(var, "").strip().strip("/")
+                  if value and value not in refs:
+                      refs.append(value)
+              return refs
+
+
+          def _resolve_relative_file(resolved_root: Path, rel_segments: list[str]) -> Path | None:
+              if not rel_segments or any(seg in ("", ".", "..") for seg in rel_segments):
+                  return None
+              candidate = resolved_root.joinpath(*rel_segments).resolve()
+              try:
+                  candidate.relative_to(resolved_root)
+              except ValueError:
+                  return None
+              if candidate.is_file() and candidate.stat().st_size > 0:
+                  return candidate
+              return None
+
+
           def _resolve_repo_blob_file(repo_root: Path, rest_segments: list[str]) -> Path | None:
               resolved_root = repo_root.resolve()
+              allowed_refs = _allowed_refs()
+              if allowed_refs:
+                  for ref in allowed_refs:
+                      ref_segments = [seg for seg in ref.split("/") if seg]
+                      if len(rest_segments) > len(ref_segments) and rest_segments[: len(ref_segments)] == ref_segments:
+                          candidate = _resolve_relative_file(resolved_root, rest_segments[len(ref_segments) :])
+                          if candidate is not None:
+                              return candidate
+                  return None
+
               for split_index in range(1, len(rest_segments)):
-                  rel_segments = rest_segments[split_index:]
-                  if any(seg in ("", ".", "..") for seg in rel_segments):
-                      continue
-                  candidate = resolved_root.joinpath(*rel_segments).resolve()
-                  try:
-                      candidate.relative_to(resolved_root)
-                  except ValueError:
-                      continue
-                  if candidate.is_file() and candidate.stat().st_size > 0:
+                  candidate = _resolve_relative_file(resolved_root, rest_segments[split_index:])
+                  if candidate is not None:
                       return candidate
               return None
 
@@ -163,6 +223,14 @@ jobs:
                       return True, "github user-attachments asset", None
 
                   if len(segments) >= 5 and segments[2] == "blob":
+                      expected_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+                      url_repo = f"{segments[0]}/{segments[1]}"
+                      if expected_repo and url_repo.lower() != expected_repo.lower():
+                          return (
+                              False,
+                              f"repo blob URL must reference {expected_repo}, got {url_repo}: {url}",
+                              None,
+                          )
                       if not _has_image_extension(path):
                           return (
                               False,
@@ -176,7 +244,7 @@ jobs:
                       if resolved is None:
                           return (
                               False,
-                              f"committed file for repo blob URL was not found or is empty under {repo_root}: {url}",
+                              f"committed file for repo blob URL was not found or ref did not match under {repo_root}: {url}",
                               None,
                           )
                       return True, "committed repo blob image", resolved

@@ -33,9 +33,17 @@ class PrInfographicCheckTest(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tempdir)
 
-    def run_check(self, body: str) -> subprocess.CompletedProcess[str]:
+    def run_check(
+        self,
+        body: str,
+        env_overrides: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
+        for key in ("GITHUB_REPOSITORY", "GITHUB_HEAD_REF", "GITHUB_SHA", "PR_HEAD_SHA"):
+            env.pop(key, None)
         env["PR_BODY"] = body
+        if env_overrides:
+            env.update(env_overrides)
         return subprocess.run(
             [sys.executable, "-"],
             input=self.script,
@@ -52,11 +60,15 @@ class PrInfographicCheckTest(unittest.TestCase):
         path.write_bytes(data)
         return path
 
-    def test_workflow_declares_input_and_safe_env_passing(self) -> None:
+    def test_workflow_declares_input_and_live_body_fetch(self) -> None:
         content = CHECKS_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("require_infographic:", content)
         self.assertIn("if: github.event_name == 'pull_request' && inputs.require_infographic", content)
-        self.assertIn("PR_BODY: ${{ github.event.pull_request.body }}", content)
+        self.assertIn("pull-requests: read", content)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", content)
+        self.assertIn("PR_NUMBER: ${{ github.event.pull_request.number }}", content)
+        self.assertIn('gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"', content)
+        self.assertNotIn("github.event.pull_request.body", content)
 
     def test_accepts_committed_repo_blob_image_with_slashed_branch(self) -> None:
         self.create_file("docs/pr-visuals/pr-infographic-check.jpg", b"\xff\xd8\xff\xe0jpeg")
@@ -64,6 +76,110 @@ class PrInfographicCheckTest(unittest.TestCase):
             "## Why\nAdd check.\n\n"
             "![Infographic](https://github.com/komaksym/pr-gate/blob/"
             "t3/add-pr-infographic-check/docs/pr-visuals/pr-infographic-check.jpg?raw=true)\n"
+        )
+        proc = self.run_check(
+            body,
+            {
+                "GITHUB_REPOSITORY": "komaksym/pr-gate",
+                "GITHUB_HEAD_REF": "t3/add-pr-infographic-check",
+                "GITHUB_SHA": "0123456789abcdef0123456789abcdef01234567",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("PASS:", proc.stdout)
+
+    def test_accepts_committed_repo_blob_image_with_commit_sha(self) -> None:
+        self.create_file("docs/pr-visuals/pr-infographic-check.png")
+        sha = "abcdef0123456789abcdef0123456789abcdef01"
+        body = (
+            f"![Infographic](https://github.com/komaksym/pr-gate/blob/"
+            f"{sha}/docs/pr-visuals/pr-infographic-check.png?raw=true)\n"
+        )
+        for sha_var in ("GITHUB_SHA", "PR_HEAD_SHA"):
+            with self.subTest(sha_var=sha_var):
+                proc = self.run_check(
+                    body,
+                    {
+                        "GITHUB_REPOSITORY": "komaksym/pr-gate",
+                        "GITHUB_HEAD_REF": "t3/add-pr-infographic-check",
+                        sha_var: sha,
+                    },
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("PASS:", proc.stdout)
+
+    def test_rejects_repo_blob_with_wrong_repo_or_wrong_ref(self) -> None:
+        self.create_file("docs/img.png")
+        env = {
+            "GITHUB_REPOSITORY": "komaksym/pr-gate",
+            "GITHUB_HEAD_REF": "t3/add-pr-infographic-check",
+            "GITHUB_SHA": "0123456789abcdef0123456789abcdef01234567",
+        }
+        cases = (
+            (
+                "wrong-org",
+                "![img](https://github.com/other-org/pr-gate/blob/"
+                "t3/add-pr-infographic-check/docs/img.png?raw=true)",
+            ),
+            (
+                "wrong-repo",
+                "![img](https://github.com/komaksym/other-repo/blob/"
+                "t3/add-pr-infographic-check/docs/img.png?raw=true)",
+            ),
+            (
+                "wrong-branch",
+                "![img](https://github.com/komaksym/pr-gate/blob/main/docs/img.png?raw=true)",
+            ),
+            (
+                "wrong-sha",
+                "![img](https://github.com/komaksym/pr-gate/blob/"
+                "ffffffffffffffffffffffffffffffffffffffff/docs/img.png?raw=true)",
+            ),
+            (
+                "extra-prefix-segment",
+                "![img](https://github.com/komaksym/pr-gate/blob/"
+                "t3/add-pr-infographic-check/extra/docs/img.png?raw=true)",
+            ),
+        )
+        for label, body in cases:
+            with self.subTest(label=label):
+                proc = self.run_check(body, env)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertIn("FAIL:", proc.stderr)
+
+    def test_rejects_image_syntax_inside_code_blocks_and_inline_code(self) -> None:
+        cases = (
+            (
+                "backtick-fence-md",
+                "```markdown\n![fake](https://github.com/user-attachments/assets/abc-123)\n```",
+            ),
+            (
+                "tilde-fence-html",
+                '~~~html\n<img src="https://github.com/user-attachments/assets/abc-123">\n~~~',
+            ),
+            (
+                "inline-backtick-md",
+                "Example: `![fake](https://github.com/user-attachments/assets/abc-123)`",
+            ),
+            (
+                "inline-backtick-html",
+                'Example: `<img src="https://raw.githubusercontent.com/org/repo/main/a.png">`',
+            ),
+            (
+                "double-backtick-span",
+                "Example: ``![fake](https://github.com/user-attachments/assets/abc-123)``",
+            ),
+        )
+        for label, body in cases:
+            with self.subTest(label=label):
+                proc = self.run_check(body)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertIn("FAIL:", proc.stderr)
+
+    def test_accepts_real_image_outside_code_block(self) -> None:
+        body = (
+            "Example: `![fake](file:///tmp/bad.png)`\n\n"
+            "![real](https://github.com/user-attachments/assets/real-123)\n"
         )
         proc = self.run_check(body)
         self.assertEqual(proc.returncode, 0, proc.stderr)
