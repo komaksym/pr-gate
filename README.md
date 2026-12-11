@@ -8,6 +8,7 @@ One required check, `gate`, for every repository.
 
 - `test` runs `npm ci`, then your command (default `npm run lint && npm run verify`). It fails when the command changes tracked files, so a stale committed build fails.
 - `title` requires a Conventional Commits PR title. It reads the current title, so a re-run picks up an edit.
+- `infographic` requires an embedded infographic image in the PR body (a committed `?raw=true` repo blob image, `raw.githubusercontent.com`, or `user-attachments/assets`). Pass `require_infographic: false` to skip it.
 - `actionlint` and `zizmor` check workflow files.
 - `secrets` runs trufflehog on the diff.
 
