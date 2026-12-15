@@ -70,7 +70,7 @@ class PrInfographicCheckTest(unittest.TestCase):
         self.assertIn('gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"', content)
         self.assertNotIn("github.event.pull_request.body", content)
 
-    def test_accepts_committed_repo_blob_image_with_slashed_branch(self) -> None:
+    def test_rejects_committed_repo_blob_image_with_slashed_branch(self) -> None:
         self.create_file("docs/pr-visuals/pr-infographic-check.jpg", b"\xff\xd8\xff\xe0jpeg")
         body = (
             "## Why\nAdd check.\n\n"
@@ -82,11 +82,15 @@ class PrInfographicCheckTest(unittest.TestCase):
             {
                 "GITHUB_REPOSITORY": "komaksym/pr-gate",
                 "GITHUB_HEAD_REF": "t3/add-pr-infographic-check",
+                "PR_HEAD_SHA": "0123456789abcdef0123456789abcdef01234567",
                 "GITHUB_SHA": "0123456789abcdef0123456789abcdef01234567",
             },
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("PASS:", proc.stdout)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("FAIL:", proc.stderr)
+        self.assertIn("mutable branch-name", proc.stderr)
+        self.assertIn("404 after", proc.stderr)
+        self.assertIn("blob/<head_sha>/", proc.stderr)
 
     def test_accepts_committed_repo_blob_image_with_commit_sha(self) -> None:
         self.create_file("docs/pr-visuals/pr-infographic-check.png")
@@ -95,25 +99,27 @@ class PrInfographicCheckTest(unittest.TestCase):
             f"![Infographic](https://github.com/komaksym/pr-gate/blob/"
             f"{sha}/docs/pr-visuals/pr-infographic-check.png?raw=true)\n"
         )
-        for sha_var in ("GITHUB_SHA", "PR_HEAD_SHA"):
-            with self.subTest(sha_var=sha_var):
-                proc = self.run_check(
-                    body,
-                    {
-                        "GITHUB_REPOSITORY": "komaksym/pr-gate",
-                        "GITHUB_HEAD_REF": "t3/add-pr-infographic-check",
-                        sha_var: sha,
-                    },
-                )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertIn("PASS:", proc.stdout)
+        proc = self.run_check(
+            body,
+            {
+                "GITHUB_REPOSITORY": "komaksym/pr-gate",
+                "GITHUB_HEAD_REF": "t3/add-pr-infographic-check",
+                "PR_HEAD_SHA": sha,
+                # Ephemeral test-merge SHA must not affect the decision.
+                "GITHUB_SHA": "ffffffffffffffffffffffffffffffffffffffff",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("PASS:", proc.stdout)
 
     def test_rejects_repo_blob_with_wrong_repo_or_wrong_ref(self) -> None:
         self.create_file("docs/img.png")
         env = {
             "GITHUB_REPOSITORY": "komaksym/pr-gate",
             "GITHUB_HEAD_REF": "t3/add-pr-infographic-check",
-            "GITHUB_SHA": "0123456789abcdef0123456789abcdef01234567",
+            "PR_HEAD_SHA": "0123456789abcdef0123456789abcdef01234567",
+            # The wrong-sha case below uses this ephemeral SHA: it must still reject.
+            "GITHUB_SHA": "ffffffffffffffffffffffffffffffffffffffff",
         }
         cases = (
             (
@@ -187,22 +193,112 @@ class PrInfographicCheckTest(unittest.TestCase):
 
     def test_accepts_html_img_and_angle_bracket_markdown(self) -> None:
         self.create_file("docs/img.png")
+        sha = "abcdef0123456789abcdef0123456789abcdef01"
         for body in (
-            '<img src="https://github.com/org/repo/blob/main/docs/img.png?raw=true" alt="shot">',
-            "![shot](<https://github.com/org/repo/blob/main/docs/img.png?raw=true>)",
+            f'<img src="https://github.com/org/repo/blob/{sha}/docs/img.png?raw=true" alt="shot">',
+            f"![shot](<https://github.com/org/repo/blob/{sha}/docs/img.png?raw=true>)",
         ):
             with self.subTest(body=body):
-                proc = self.run_check(body)
+                proc = self.run_check(body, {"PR_HEAD_SHA": sha})
                 self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_accepts_raw_githubusercontent_and_user_attachments(self) -> None:
+        sha = "abcdef0123456789abcdef0123456789abcdef01"
         for body in (
-            "![ok](https://raw.githubusercontent.com/org/repo/main/docs/diagram.webp)",
+            f"![ok](https://raw.githubusercontent.com/org/repo/{sha}/docs/diagram.webp)",
             "![ok](https://github.com/user-attachments/assets/12345678-1234-1234-1234-1234567890ab)",
         ):
             with self.subTest(body=body):
                 proc = self.run_check(body)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_rejects_raw_githubusercontent_with_branch_name(self) -> None:
+        for body in (
+            "![ok](https://raw.githubusercontent.com/org/repo/main/docs/diagram.webp)",
+            "![ok](https://raw.githubusercontent.com/org/repo/feat/my-branch/docs/diagram.png)",
+        ):
+            with self.subTest(body=body):
+                proc = self.run_check(
+                    body,
+                    {"PR_HEAD_SHA": "abcdef0123456789abcdef0123456789abcdef01"},
+                )
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertIn("FAIL:", proc.stderr)
+                self.assertIn("mutable branch-name", proc.stderr)
+                self.assertIn("404 after", proc.stderr)
+
+    def test_rejects_blob_url_using_github_sha_when_it_differs_from_pr_head_sha(self) -> None:
+        self.create_file("docs/img.png")
+        head_sha = "abcdef0123456789abcdef0123456789abcdef01"
+        merge_sha = "ffffffffffffffffffffffffffffffffffffffff"
+        env = {
+            "GITHUB_REPOSITORY": "komaksym/pr-gate",
+            "PR_HEAD_SHA": head_sha,
+            "GITHUB_SHA": merge_sha,
+        }
+        rejected = self.run_check(
+            f"![img](https://github.com/komaksym/pr-gate/blob/{merge_sha}/docs/img.png?raw=true)",
+            env,
+        )
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout)
+        self.assertIn("FAIL:", rejected.stderr)
+        accepted = self.run_check(
+            f"![img](https://github.com/komaksym/pr-gate/blob/{head_sha}/docs/img.png?raw=true)",
+            env,
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertIn("PASS:", accepted.stdout)
+
+    def test_raw_githubusercontent_requires_exact_repo_and_pr_head_sha(self) -> None:
+        head_sha = "abcdef0123456789abcdef0123456789abcdef01"
+        merge_sha = "ffffffffffffffffffffffffffffffffffffffff"
+        env = {
+            "GITHUB_REPOSITORY": "komaksym/pr-gate",
+            "PR_HEAD_SHA": head_sha,
+            "GITHUB_SHA": merge_sha,
+        }
+        cases = (
+            (
+                "wrong-repo",
+                f"![img](https://raw.githubusercontent.com/komaksym/other-repo/{head_sha}/docs/img.png)",
+                "must reference komaksym/pr-gate",
+            ),
+            (
+                "wrong-org",
+                f"![img](https://raw.githubusercontent.com/other-org/pr-gate/{head_sha}/docs/img.png)",
+                "must reference komaksym/pr-gate",
+            ),
+            (
+                "github-sha-not-pr-head-sha",
+                f"![img](https://raw.githubusercontent.com/komaksym/pr-gate/{merge_sha}/docs/img.png)",
+                "did not match PR_HEAD_SHA",
+            ),
+            (
+                "other-sha",
+                "![img](https://raw.githubusercontent.com/komaksym/pr-gate/"
+                "0123456789abcdef0123456789abcdef01234567/docs/img.png)",
+                "did not match PR_HEAD_SHA",
+            ),
+        )
+        for label, body, message in cases:
+            with self.subTest(label=label):
+                proc = self.run_check(body, env)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertIn("FAIL:", proc.stderr)
+                self.assertIn(message, proc.stderr)
+        accepted = self.run_check(
+            f"![img](https://raw.githubusercontent.com/komaksym/pr-gate/{head_sha}/docs/img.png)",
+            env,
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertIn("PASS:", accepted.stdout)
+
+    def test_accepts_blob_with_any_40hex_sha_when_no_sha_env(self) -> None:
+        self.create_file("docs/img.png")
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        body = f"![ok](https://github.com/org/repo/blob/{sha}/docs/img.png?raw=true)"
+        proc = self.run_check(body)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_accepts_when_second_image_is_valid(self) -> None:
         body = (
