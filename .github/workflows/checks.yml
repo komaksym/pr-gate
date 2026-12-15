@@ -170,7 +170,7 @@ jobs:
 
           def _allowed_shas() -> list[str]:
               shas: list[str] = []
-              for var in ("PR_HEAD_SHA", "GITHUB_SHA"):
+              for var in ("PR_HEAD_SHA",):
                   value = os.environ.get(var, "").strip().strip("/")
                   if value and SHA_RE.match(value) and value.lower() not in shas:
                       shas.append(value.lower())
@@ -241,7 +241,7 @@ jobs:
                               "mutable branch-name blob URL is not allowed "
                               f"({segments[3]}): branch-name URLs 404 after the branch is "
                               "deleted on merge; use blob/<head_sha>/<path>?raw=true with a "
-                              f"40-hex commit SHA (PR_HEAD_SHA or GITHUB_SHA): {url}",
+                              f"40-hex commit SHA (PR_HEAD_SHA): {url}",
                               None,
                           )
                       resolved = _resolve_repo_blob_file(repo_root, segments[3:])
@@ -249,7 +249,7 @@ jobs:
                           return (
                               False,
                               f"committed file for repo blob URL was not found or commit SHA did not "
-                              f"match PR_HEAD_SHA/GITHUB_SHA under {repo_root}: {url}",
+                              f"match PR_HEAD_SHA under {repo_root}: {url}",
                               None,
                           )
                       return True, "committed repo blob image", resolved
@@ -257,6 +257,15 @@ jobs:
                   return False, f"unsupported github.com image URL: {url}", None
 
               if host == "raw.githubusercontent.com":
+                  expected_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+                  if expected_repo and len(segments) >= 2:
+                      url_repo = f"{segments[0]}/{segments[1]}"
+                      if url_repo.lower() != expected_repo.lower():
+                          return (
+                              False,
+                              f"raw.githubusercontent.com URL must reference {expected_repo}, got {url_repo}: {url}",
+                              None,
+                          )
                   if len(segments) >= 4 and not SHA_RE.match(segments[2]):
                       return (
                           False,
@@ -267,6 +276,13 @@ jobs:
                           None,
                       )
                   if len(segments) >= 4 and _has_image_extension(path):
+                      allowed_shas = _allowed_shas()
+                      if allowed_shas and segments[2].lower() not in allowed_shas:
+                          return (
+                              False,
+                              f"raw.githubusercontent.com URL commit SHA did not match PR_HEAD_SHA: {url}",
+                              None,
+                          )
                       return True, "raw.githubusercontent.com image", None
                   return (
                       False,
