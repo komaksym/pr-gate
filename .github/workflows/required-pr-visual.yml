@@ -1,0 +1,14 @@
+name: PR infographic
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  visual:
+    uses: komaksym/pr-gate/.github/workflows/pr-visual.yml@e0bec6b2ad35a37b532184d321a38bc248a49c5e
+    permissions:
+      contents: read
+      pull-requests: read
